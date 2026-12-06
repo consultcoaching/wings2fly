@@ -1,70 +1,42 @@
-# AstraCore Universal Gate & Compliance Seal — Specificatie
+# AstraCore Universal Gate — Specificatie V2
 
-## 1. Doel
+## Doel
+Universele mens-in-de-lus gate voor alle autonome AI-acties: LLM-calls, bestandsoperaties, deployments, betalingen, e-mails, API-mutaties, database-writes en systeemcommando's. Fail-closed, tamper-evident, eIDAS-aligned.
 
-Uitbreiding van de approval-engine van LLM-only naar **alle autonome acties**.
-Elke file-operatie, deployment, betaling, e-mail of database-write passeert
-de mens-in-de-lus gate. Fail-closed: default is blokkeren.
+## Architectuur (laagvolgorde)
 
-## 2. Architectuur
+1. **canon/policy.json** — configureerbare beleidsregels (low_risk_auto, always_manual_default, high_risk_tools_force_approval, max_tools_auto).
+2. **runtime/policyEngine.js** — evalueert elke actie tegen canon; default blokkeert.
+3. **runtime/modelGateway.js** — OpenAI-compatible gateway-client met Zod-validatie, AbortController-timeouts, max_tokens-enforcement, request-id's.
+4. **runtime/universalApprovalEngine.js** — 9 actiecategorieën, risicomatrix, rate limiting, expiry-cleanup, payload-integriteitscheck (SHA256), execute-if-approved met resultaat-hash.
+5. **runtime/audit.js** — append-only JSONL, hash-chain (prev_hash), Ed25519-handtekening per entry, verifyChain, public-key endpoint.
+6. **runtime/complianceSeal.js** — sector-specifieke evidence-bundels (BIV 10jr, beroepsgeheim 5jr, GDPR 3jr), artifact-presence-check, seal-chain, summary-stats.
+7. **routes/controlled-run.routes.js** — execute, SSE-stream (policy-recheck + disconnect-handling), kill.
+8. **routes/control-room.routes.js** — models, policy-preview, cost-estimate, canon, audit-query, audit-verify, public-key.
+9. **src/ControlRoom.jsx** — React UI: 13 hooks, loading/error/cost-preview, kill-confirm, dark/light, JSON-validatie, audit-verify, shortcuts, responsive.
 
-```
-Actie-aanvraag → Zod-validatie → Risk-matrix → Policy-engine
-       ↓
-  AUTO_APPROVED (laag risico, canon-toegestaan)
-  PENDING → menselijke goedkeuring → APPROVED / REJECTED / EXPIRED
-       ↓
-  Payload-integriteitscheck (SHA256) → executor → audit (hash-chain + Ed25519)
-```
+## Beveiligingsgaranties
 
-## 3. Actiecategorieën en risicomatrix
+- Elke entry: ts, id, prev_hash, hash (SHA256), signature (Ed25519).
+- Payload-integriteit: hash bij aanmaak = hash bij executie, anders TAMPERED.
+- Stream-endpoint hercontroleert policy vóór proxy.
+- Client-disconnect annuleert reader + eindigt response.
+- Rate limit: 20 requests/minuut per aanvrager.
+- Expiry: default 1 uur, configureerbaar 1s–24u.
+- Seal-chain: elke compliance-seal koppelt aan vorige seal-hash.
 
-| Categorie | Risico | Auto-toegestaan |
-|-----------|--------|-----------------|
-| llm_call | low | Ja (indien canon) |
-| file_write | medium | Nee |
-| file_delete | high | Nee |
-| deployment | high | Nee |
-| payment | high | Nee |
-| email_send | medium | Nee |
-| api_mutation | medium | Nee |
-| database_write | high | Nee |
-| system_command | high | Nee |
+## Compliance-mapping
 
-## 4. Tamper-bescherming
+| Sector | Retentie | Vereiste artifacts | Audit-focus |
+|--------|----------|--------------------|-------------|
+| BIV | 10 jaar | EPC, bodemattest, asbestattest, elek. keuring | APPROVAL_GRANTED, EXECUTED, MODEL_EXECUTED |
+| Beroepsgeheim | 5 jaar | client-consent, data-minimization-log | APPROVAL_GRANTED, REJECTED, EMAIL_SEND |
+| GDPR | 3 jaar | processing-register, retention-policy | REQUESTED, GRANTED, EXECUTED, MODEL_FAILED |
 
-- Elke approval bevat `payload_hash` (SHA256 van de payload).
-- Bij executie wordt de hash herberekend. Mismatch → status `TAMPERED`,
-  audit-entry, executie geblokkeerd.
-- Verlopen approvals (default 1 uur) worden geweigerd.
+## Wat nog ontbreekt (V3)
 
-## 5. Compliance Seal
-
-Sector-specifieke evidence-bundels met volledige audit-keten:
-
-- **BIV**: 10 jaar bewaartermijn, EPC/bodem/asbest/elektrisch als
-  verplichte artifacten. Gericht op approval- en model-events.
-- **Beroepsgeheim**: 5 jaar, client-consent + data-minimalisatie.
-  Gericht op approvals en e-mail.
-- **GDPR**: 3 jaar, verwerkingsregister + retentie. Gericht op alle
-  approval-lifecycle-events.
-
-Elke seal bevat: bundle-hash, publieke Ed25519-sleutel, volledige
-ketenverificatie en de gefilterde evidence-records.
-
-## 6. API-eindpunten
-
-- `POST /api/controlled-run/approvals` — aanvraag
-- `POST /api/controlled-run/approvals/:id/approve` — goedkeuren
-- `POST /api/controlled-run/approvals/:id/reject` — afkeuren
-- `GET  /api/controlled-run/approvals/pending` — openstaande
-- `POST /api/controlled-run/approvals/:id/execute` — uitvoeren
-- `POST /api/control/compliance/seal/:sector` — seal genereren
-- `GET  /api/control/compliance/sectors` — sectoren
-
-## 7. Rechtspositie
-
-- Intern: volledige non-repudiation via Ed25519.
-- Extern juridisch bindend: vereist QES via QTSP (eIDAS).
-- De seal-bundel is voorbereid op externe verificatie:
-  publieke sleutel + keten + hashes in één exporteerbaar JSON.
+- Persistentie van approvals (nu in-memory Map; verlies bij restart).
+- Prometheus/OpenTelemetry metrics.
+- Integratietests + fail-closed tests.
+- eIDAS QES via QTSP voor extern juridisch bewijs.
+- Multi-tenant isolatie.

@@ -7,10 +7,13 @@ import { verifyChain, query as auditQuery, getPublicKey } from "./​ audit.js".
  * Compliance Seal — eIDAS-aligned evidence packaging for regulated sectors.
  * BIV (vastgoed), beroepsgeheim (advocaten), GDPR accountability.
  * Produces a signed, hash-chained evidence bundle exportable for audits.
+ * V2: fixed syntax, artifact-presence check, seal chaining, summary stats.
  */
 
 const SEAL_DIR = process.env.SEAL_DIR || path.resolve("audit", "seals");
 if (!fs.existsSync(SEAL_DIR)) fs.mkdirSync(SEAL_DIR, { recursive: true });
+
+const SEAL_CHAIN_FILE = path.join(SEAL_DIR, "seal.chain");
 
 const SECTOR_CONFIG = {
   BIV: {
@@ -37,13 +40,24 @@ function sha256(value) {
   return crypto.createHash("sha256").update(typeof value === "string" ? value : JSON.stringify(value)).digest("hex");
 }
 
+function getLastSealHash() {
+  try {
+    if (fs.existsSync(SEAL_CHAIN_FILE)) return fs.readFileSync(SEAL_CHAIN_FILE, "utf8").trim();
+  } catch {} 
+  return "GENESIS";
+}
+
+function setLastSealHash(hash) {
+  fs.writeFileSync(SEAL_CHAIN_FILE, hash, "utf8");
+}
+
 export async function createComplianceSeal(sector, options = {}) {
   const config = SECTOR_CONFIG[sector];
   if (!config) throw new Error(`UNKNOWN_SECTOR:${sector}`);
 
   const chainCheck = await verifyChain();
-  if (!chainCheck valid) {
-    throw new Error(`AUDIT_CHAIN_INVALID:${chainCheck.reason}`);
+  if (!chainCheck || !chainCheck valid) {
+    throw new Error(`AUDIT_CHAIN_INVALID:${chainCheck && chainCheck.reason}`);
   }
 
   const since = options.since || new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -51,16 +65,32 @@ export async function createComplianceSeal(sector, options = {}) {
 
   const focused = records.filter(r => config.audit_focus.includes(r.action));
 
+  // Artifact presence check per sector requirements
+  const artifactStatus = {};
+  for (const art of config.required_artifacts) {
+    artifactStatus[art] = {
+      required: true,
+      present_in_period: records.some(r =>
+        (r.action === "APPROVAL_EXECUTED" || r.action === "MODEL_EXECUTED") &&
+        JSON.stringify(r).includes(art)
+      )
+    };
+  }
+
+  const prevSealHash = getLastSealHash();
+
   const bundle = {
     sector,
     sector_label: config.label,
     generated_at: new Date().toISOString(),
     period: { since, until: new Date().toISOString() },
-    audit_chain_valid: chainCheck valid,
+    audit_chain_valid: chainCheck && chainCheck valid,
     records_checked: chainCheck.checked,
     focused_records: focused.length,
     retention_policy_years: config.retention_years,
     required_artifacts: config.required_artifacts,
+    artifact_status: artifactStatus,
+    prev_seal_hash: prevSealHash,
     public_key_pem: getPublicKey(),
     evidence: focused.map(r => ({
       id: r.id,
@@ -75,17 +105,29 @@ export async function createComplianceSeal(sector, options = {}) {
 
   const bundleHash = sha256(bundle);
   bundle.bundle_hash = bundleHash;
+  setLastSealHash(bundleHash);
 
-  const filename = `seal-${sector.toLowerCase()}-${Date.now()}.json";
+  const filename = `seal-${sector.toLowerCase()}-${Date.now()}.json`;
   const filepath = path.join(SEAL_DIR, filename);
   await fs.promises.writeFile(filepath, JSON.stringify(bundle, null, 2), "utf8");
+
+  // Summary stats for quick compliance readout
+  const stats = {
+    granted: focused.filter(r => r.action === "APPROVAL_GRANTED").length,
+    rejected: focused.filter(r => r.action === "APPROVAL_REJECTED").length,
+    executed: focused.filter(r => r.action === "APPROVAL_EXECUTED").length,
+    failed: focused.filter(r => r.action === "MODEL_FAILED").length
+  };
 
   return {
     sector,
     filename,
     bundle_hash: bundleHash,
+    prev_seal_hash: prevSealHash,
     records_sealed: focused.length,
-    chain_valid: chainCheck valid,
+    chain_valid: chainCheck && chainCheck valid,
+    stats,
+    artifact_status: artifactStatus,
     path: filepath
   };
 }
@@ -94,6 +136,25 @@ export function listSectors() {
   return Object.entries(SECTOR_CONFIG).map(([key, cfg]) => ({
     key,
     label: cfg.label,
-    retention_years: cfg.retention_years
+    retention_years: cfg.retention_years,
+    required_artifacts: cfg.required_artifacts
   }));
+}
+
+export async function verifySealChain() {
+  const seals = fs.existsSync(SEAL_DIR)
+    ? fs.readdirSync(SEAL_DIR).filter(f => f.startsWith("seal-") && f.endsWith(".json")).sort()
+    : [];
+  let prev = "GENESIS";
+  let checked = 0;
+  for (const file of seals) {
+    const raw = JSON.parse(fs.readFileSync(path.join(SEAL_DIR, file), "utf8"));
+    const { bundle_hash, prev_seal_hash, ...rest } = raw;
+    if (sha256(rest) !== bundle_hash) return { valid: false, reason: "SEAL_HASH_MISMATCH", at: file, checked };
+    if (prev_seal_hash !== prev) return { valid: false, reason: "SEAL_CHAIN_BREAK", at: file, checked };
+    prev = bundle_hash;
+    checked++;
+  }
+  if (getLastSealHash() !== prev) return { valid: false, reason: "SEAL_HEAD_MISMATCH", checked };
+  return { valid: true, checked };
 }
