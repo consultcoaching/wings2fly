@@ -1,0 +1,8 @@
+{
+  "model_control": {
+    "low_risk_auto": true,
+    "always_manual_default": false,
+    "high_risk_tools_force_approval": true,
+    "max_tools_auto": 0
+  }
+}
