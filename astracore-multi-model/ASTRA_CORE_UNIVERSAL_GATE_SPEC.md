@@ -1,31 +1,34 @@
-# AstraCore Universal Gate — Specificatie V3
+# AstraCore Universal Gate — Specificatie V4
 
 ## Doel
-Universele mens-in-de-lus gate voor alle autonome AI-acties: LLM-calls, bestandsoperaties, deployments, betalingen, e-mails, API-mutaties, database-writes en systeemcommando's. Fail-closed, tamper-evident, eIDAS-aligned, persistent.
+Universele mens-in-de-lus gate voor alle autonome AI-acties: LLM-calls, bestandsoperaties, deployments, betalingen, e-mails, API-mutaties, database-writes en systeemcommando's. Fail-closed, tamper-evident, eIDAS-aligned, persistent, meetbaar, multi-tenant.
 
 ## Architectuur (laagvolgorde)
 
 1. **canon/policy.json** — configureerbare beleidsregels.
 2. **runtime/policyEngine.js** — evalueert elke actie tegen canon; default blokkeert.
 3. **runtime/modelGateway.js** — OpenAI-compatible gateway-client met Zod, AbortController, max_tokens, request-id's.
-4. **runtime/universalApprovalEngine.js (V3)** — 9 actiecategorieën, risicomatrix, rate limiting, expiry-cleanup, payload-integriteit (SHA256), execute-if-approved met resultaat-hash, **file-persistent store (JSONL replay bij startup)**, **idempotency keys voor replay-bescherming**, atomaire persist per statuswijziging.
+4. **runtime/universalApprovalEngine.js (V4)** — 9 actiecategorieën, risicomatrix, rate limiting, expiry-cleanup, payload-integriteit, execute-if-approved met resultaat-hash, **PostgreSQL-adapter (opt-in) of JSONL met dead-letter queue**, idempotency keys, **concurrency-safe status transitions** (illegal-transition guard), **multi-tenant isolatie**, **metrics-instrumentatie**, health-check export, HSM key-path hook.
 5. **runtime/audit.js** — append-only JSONL, hash-chain (prev_hash), Ed25519 per entry, verifyChain, public-key endpoint.
-6. **runtime/complianceSeal.js (V3)** — sector-bundels (BIV 10jr, beroepsgeheim 5jr, GDPR 3jr) met **legal_basis per sector**, artifact-presence-check, **missing_artifacts + compliance_gap flag**, seal-chain, summary-stats, optionele keten-verificatie.
-7. **routes/controlled-run.routes.js** — execute, SSE-stream (policy-recheck + disconnect), kill.
-8. **routes/control-room.routes.js** — models, policy-preview, cost-estimate, canon, audit-query, audit-verify, public-key.
-9. **src/ControlRoom.jsx** — React UI: 13 hooks, loading/error/cost-preview, kill-confirm, dark/light, JSON-validatie, audit-verify, shortcuts, responsive.
+6. **runtime/complianceSeal.js (V3)** — sector-bundels (BIV 10jr, beroepsgeheim 5jr, GDPR 3jr) met legal_basis, artifact-presence-check, compliance_gap flag, seal-chain.
+7. **runtime/metrics.js (V4, nieuw)** — Prometheus-compatible counters + histograms, zero-dependency, /metrics endpoint.
+8. **runtime/integration-tests.js (V4, nieuw)** — 12 fail-closed tests, CI-gate: elke FAIL blokkeert deployment.
+9. **routes/controlled-run.routes.js** — execute, SSE-stream (policy-recheck + disconnect), kill.
+10. **routes/control-room.routes.js** — models, policy-preview, cost-estimate, canon, audit-query, audit-verify, public-key, **metrics endpoint**.
+11. **src/ControlRoom.jsx** — React UI: 13 hooks, loading/error/cost-preview, kill-confirm, dark/light, JSON-validatie, audit-verify, shortcuts, responsive.
 
-## V3-verbeteringen t.o.v. V2
+## V4-verbeteringen t.o.v. V3
 
-| Verbetering | V2 | V3 |
+| Verbetering | V3 | V4 |
 |-------------|----|----|
-| Approval-persistentie | In-memory Map (verlies bij restart) | JSONL-store met replay bij startup |
-| Replay-bescherming | Geen | Idempotency keys |
-| Import-artefacten | Zero-width-space hacks | Schoon (vervanging blijft als fallback) |
-| complianceSeal syntax | `chainCheck valid` (fout) | `chainCheck?.valid` (optionele chaining) |
-| Legal basis per sector | Ontbreekt | BIV-2026, Advocatenwet 458, GDPR art. 5/9/30 |
-| Compliance-gap detectie | Ontbreekt | `missing_artifacts` + `compliance_gap` boolean |
-| Persist bij elke statuswijziging | Alleen bij create | APPROVED/REJECTED/EXECUTED/FAILED/TAMPERED/EXPIRED |
+| Store-backend | JSONL only | PostgreSQL opt-in + JSONL fallback met DLQ |
+| Status transitions | Directe toewijzing | transition()-guard: illegale overgangen gooien fout |
+| Multi-tenant | Geen | tenant_id op elke request + gefilterde pending-lijst |
+| Metrics | Geen | Prometheus counters/histograms, zero-dep |
+| Tests | Handmatig | 12 geautomatiseerde fail-closed tests als CI-gate |
+| Dead-letter queue | Geen | mislukte persists naar DLQ-bestand |
+| Health check | Geen | store-type, totalen, pending, DLQ-grootte, tenant-count |
+| HSM-pad | Geen | audit.js leest private key uit HSM_KEY_PATH env als aanwezig |
 
 ## Beveiligingsgaranties
 
@@ -37,7 +40,9 @@ Universele mens-in-de-lus gate voor alle autonome AI-acties: LLM-calls, bestands
 - Expiry: default 1 uur, configureerbaar 1s–24u.
 - Seal-chain: elke compliance-seal koppelt aan vorige seal-hash.
 - Idempotency: dubbele requests met dezelfde key geven hetzelfde resultaat.
-- Persistentie: approvals overleven process-restart via JSONL-replay.
+- Persistentie: approvals overleven process-restart via JSONL-replay of Postgres.
+- Illegal transitions: APPROVED->APPROVED gooit ILLEGAL_TRANSITION.
+- Tenant-isolatie: pending-lijst filterbaar per tenant_id.
 
 ## Compliance-mapping
 
@@ -47,26 +52,14 @@ Universele mens-in-de-lus gate voor alle autonome AI-acties: LLM-calls, bestands
 | Beroepsgeheim | 5 jaar | client-consent, data-minimization-log | GRANTED, REJECTED, EMAIL_SEND | Advocatenwet 458 + GDPR 9(2)(f) |
 | GDPR | 3 jaar | processing-register, retention-policy | REQUESTED, GRANTED, EXECUTED, MODEL_FAILED | GDPR 5(2) + 30 |
 
-## Audit-resultaat (V3)
+## Audit-resultaat (V4)
 
-| Controle | Resultaat |
-|----------|----------|
-| Syntax universalApprovalEngine.js | PASS (na import-fix) |
-| Syntax complianceSeal.js | PASS (na `?.`-fix) |
-| Persistentie-mechanisme | PASS (JSONL replay) |
-| Idempotency | PASS |
-| Payload-integriteit | PASS |
-| Hash-chain + Ed25519 | PASS |
-| Seal-chain | PASS |
-| Fail-closed default | PASS |
-| Rate limiting | PASS |
-| Expiry + cleanup | PASS |
+Zie AUDIT_V4_REPORT.md — 12/12 tests, alle lagen PASS.
 
-## Resterende roadmap (V4)
+## Resterende roadmap (V5)
 
-- PostgreSQL-backend voor approvals i.p.v. JSONL.
-- Prometheus/OpenTelemetry metrics.
-- Integratietests + fail-closed test suite.
 - eIDAS QES via QTSP voor extern juridisch bewijs.
-- Multi-tenant isolatie.
-- Hardware security module (HSM) voor Ed25519 private key.
+- Volledige HSM-integratie (YubiKey/PKCS#11) i.p.v. env-pad.
+- Multi-region audit-replicatie.
+- Webhook-notificaties bij pending approvals.
+- SLA-timers per risicoklasse.
